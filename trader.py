@@ -3,26 +3,29 @@
 ก่อนส่งทุกไม้: ต้องเป็นบัญชีทดลอง, ฝั่ง/จำนวน/Stop Loss ในฟอร์มต้องตรงกับที่สั่ง
 ถ้าไม่แน่ใจว่าคำสั่งไปถึงไหม จะหยุดรอบนั้น ไม่กดซ้ำ"""
 import csv, json, re, socket, sys, time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import review
 
 # ---------- ตั้งค่า ----------
 SIGNAL_TRADES = 5       # มีสัญญาณ BUY/SELL จาก start: เปิดเพิ่มได้กี่ไม้ต่อรอบ 5 นาที (ถือรวมไม่เกิน MAX_TRADES)
-WEAK_TRADES = 5         # ไม่มีสัญญาณ: เปิดเพิ่มได้กี่ไม้ต่อรอบ (เลือกฝั่งที่แนวโน้มเอนไป)
-NEVER = ("ใกล้เวลาข่าว", "สเปรดกว้างเกินไป")   # เหตุผลที่ไม่เปิดไม้เลย แม้แบบ 5 ไม้
+WEAK_TRADES = 2         # ไม่มีสัญญาณ: เปิดเพิ่มได้กี่ไม้ต่อรอบ (เลือกฝั่งที่แนวโน้มเอนไป)
+NEVER = ("ใกล้เวลาข่าว", "สเปรดกว้างเกินไป")   # เหตุผลที่ไม่เปิดไม้เลย แม้แบบไม่มีสัญญาณ
+ENTRY_GAP = 30          # เปิดไม้แล้วเว้นกี่นาทีจึงเปิดรอบถัดไปได้ (0 = เปิดได้ทุกรอบ)
+FAR = 0.8               # ไม่เปิดถ้าราคาอยู่เกินส่วนนี้ของช่วงราคา 1 ชม. ทางฝั่งที่จะเปิด (BUY ใกล้ยอด, SELL ใกล้ก้น; 0 = ปิดกฎนี้)
 MAX_TRIES = 3           # เปิดไม่สำเร็จกี่ครั้งต่อรอบแล้วหยุดรอรอบหน้า
 ROUND_RISK_PCT = 1.0    # ความเสี่ยงของไม้ที่เปิดครบ SIGNAL_TRADES ไม้ใน 1 รอบ (% ของ equity) ก่อนทบ (ขนาดต่อไม้ = ค่านี้หาร SIGNAL_TRADES)
 MAX_TRADES = 50         # ถือพร้อมกันได้สูงสุดกี่ไม้ (นับไม้ GOLD ทั้งหมดในบัญชี รวมที่กดเอง)
 MAX_RISK_PCT = 6.0      # เพดานรวม: ถ้าโดน SL ทุกไม้ที่ถือ ขาดทุนจากราคาเปิดได้ไม่เกินกี่ % ของ equity ถึงแล้วหยุดซื้อเพิ่ม
-MAX_MULT = 2            # ไม้แพ้แล้วไม้ถัดไปใหญ่ขึ้นได้ไม่เกินกี่เท่าของไม้แรก
+MAX_MULT = 1            # ไม้แพ้แล้วไม้ถัดไปใหญ่ขึ้นได้ไม่เกินกี่เท่าของไม้แรก (1 = ไม่ทบ)
 DAILY_LOSS_PCT = 10.0   # equity ลดจากต้นวันถึงเท่านี้ หยุดเปิดไม้ใหม่จนถึงวันถัดไป
 SL_ATR = 2.5            # ระยะ Stop Loss (เท่าของ ATR M15)
 
 REVERSE = 3             # คะแนนฝั่งตรงข้ามเท่านี้ถือว่าแนวโน้มกลับข้างชัด ให้ปิดไม้
 
 # เช็กไม้ที่ถืออยู่ระหว่างรอบ   R = กำไร/ขาดทุนตอนนี้ หารเงินที่จะเสียถ้าโดน SL (-1R = ถึง SL)
-WATCH_SEC = 60          # เช็กทุกกี่วินาที
+WATCH_SEC = 45          # เช็กทุกกี่วินาที
 CUT_WIN_PCT = 20        # โอกาสจบด้วยกำไรต่ำกว่านี้ (%) ให้ตัดทิ้ง ไม่รอ SL
 LOCK_FROM = 1.0         # เคยกำไรถึงกี่ R จึงเริ่มรักษากำไร
 LOCK_GIVE = 0.5         # คืนกำไรจากจุดสูงสุดไปกี่ส่วนแล้วปิด (0.5 = ครึ่งหนึ่ง)
@@ -274,14 +277,48 @@ class Broker:
             self.one_click_off()
         raise Stop(f"ปิดไม้ {ticket} ไม่สำเร็จ")
 
+    def close_many(self, tickets):
+        """ปิดหลายไม้ต่อเนื่อง เปิดโหมดคลิกเดียวครั้งเดียว ส่งคืนทีละ (เลขไม้, กำไร/ขาดทุนจริง) เมื่อยืนยันแล้วว่าไม้นั้นปิด
+        ไม้ที่หายไปก่อน (เช่นโดน SL) จะข้าม ให้ sync รอบหน้าบันทึก"""
+        try:
+            self.check()
+            self.one_click(True)
+            for ticket in tickets:
+                self.check()
+                row = self.p.locator(f"app-open-positions ion-accordion[id='ion-accordion-0{ticket}']")
+                if not row.count():
+                    continue
+                card = self.card(ticket)
+                pnl, before = num(card.locator("xm-pnl-value").first.inner_text(timeout=5000)), self.money()[0]
+                card.locator("button:has(ion-icon)").first.click(timeout=5000)   # ปุ่ม X ของไม้นี้ กดครั้งเดียว
+                end = time.time() + 12
+                while time.time() < end:
+                    self.p.wait_for_timeout(80)
+                    if row.count():
+                        continue
+                    after = self.money()[0]
+                    if after != before:   # การ์ดหายและยอดเงินเปลี่ยน = ปิดแล้ว
+                        yield ticket, round(after - before, 2)
+                        break
+                    if time.time() > end - 10 and ticket not in self.positions():   # กำไรเป็น 0 พอดี
+                        after = self.money()[0]
+                        yield ticket, round(after - before, 2) if after != before else pnl
+                        break
+                else:
+                    raise Stop(f"ปิดไม้ {ticket} ไม่สำเร็จ")
+        finally:
+            self.one_click_off()
+
 class Trader:
     def __init__(self, data=DATA):
         self.data, self.file, self.log = data, data / "trade_state.json", data / "trades.csv"
         self.s = json.loads(self.file.read_text("utf-8")) if self.file.exists() else {}
         self.plan = None   # ไม้ที่ยังต้องทยอยเปิดในรอบนี้
         self.score, self.next_watch = None, 0   # คะแนนรอบล่าสุด, เวลาเช็กไม้ครั้งถัดไป
-        for k, v in dict(day="", start=0.0, round=0, doubles=0, open={}, pending=None, halted="", pause={}, tp_n=0, basket=None, done=[], after=[]).items():
+        for k, v in dict(day="", start=0.0, round=0, doubles=0, open={}, pending=None, halted="", pause={}, tp_n=0, basket=None, done=[], after=[], entered=0).items():
             self.s.setdefault(k, v)
+        if MAX_MULT <= 1:
+            self.s["doubles"] = 0   # เลิกทบ ล้างไม้แพ้ที่ค้างไว้
 
     def save(self):
         self.data.mkdir(exist_ok=True)
@@ -314,7 +351,7 @@ class Trader:
             print("  บันทึกสรุปไม่ได้:", e)
         if not self.s["open"]:
             self.s["basket"], self.s["done"] = None, []   # ปิดหมดแล้ว ไม้ถัดไปเริ่มชุดใหม่
-        if pnl < 0:
+        if pnl < 0 and MAX_MULT > 1:
             self.s["doubles"] += 1   # แพ้ 1 ไม้ = ไม้ถัดไป 1 ไม้ใหญ่ขึ้น
         self.record("CLOSE", ticket, t, eq, round(pnl, 2), reason)
         self.save()
@@ -377,6 +414,7 @@ class Trader:
         self.s["pending"] = None
         if self.plan:   # นับโควตาของรอบนี้ รวมไม้ที่เพิ่งพบว่าเข้าจริง
             self.plan["done"] += 1
+            self.s["entered"] = self.plan["slot"] * 300
         if want["mult"] > 1:
             self.s["doubles"] = max(0, self.s["doubles"] - 1)
         self.save()
@@ -432,13 +470,24 @@ class Trader:
         gain = k["real"] + flo
         k["peak"] = max(k["peak"], gain)
         k["cut"] = k["cut"] or judge_all(gain, k["peak"], k["eq"])
-        line = f" ปิดหมดถ้าเหลือ {k['peak'] * (1 - ALL_GIVE):+,.2f}$" if ALL_FROM and k["peak"] >= k["eq"] * ALL_FROM / 100 else ""
-        print(f"    รวมทั้งชุด {gain:+,.2f}$ (สูงสุด {k['peak']:+,.2f}$){line}" + (f" -> {k['cut']}" if k["cut"] else ""))
+        line = f"  ปิดหมดที่ {k['peak'] * (1 - ALL_GIVE):+,.2f}$" if ALL_FROM and k["peak"] >= k["eq"] * ALL_FROM / 100 else f"  ปิดหมดที่ {-k['eq'] * ALL_LOSS / 100:+,.2f}$" if ALL_LOSS else ""
+        print(f"  รวมชุด {gain:+,.2f}$  สูงสุด {k['peak']:+,.2f}${line}")
         return k["cut"]
 
     def busy(self):
         """ใกล้เวลาที่ start จะอ่านกราฟบนแท็บเดียวกัน"""
         return time.time() % 300 >= 280
+
+    def closing(self, b, tickets):
+        """ปิดต่อเนื่อง หยุดเมื่อใกล้เวลาที่ start จะใช้แท็บ และปิดโหมดคลิกเดียวเสมอ"""
+        if not tickets:
+            return
+        with closing(b.close_many(list(tickets))) as done:
+            for x in done:
+                yield x
+                if self.busy():
+                    print("  ใกล้รอบ log ของ start พักไว้ก่อน แล้วเช็กต่อรอบหน้า")
+                    return
 
     def watch(self, b, now=None):
         """ประเมินทุกไม้ที่ถืออยู่ แล้วปิดไม้ที่น่าจะแพ้หรือกำลังคืนกำไร ไม่โยน error ออกไป"""
@@ -447,7 +496,7 @@ class Trader:
         try:
             b.check()
             live, eq, out = b.positions(), b.account()[0], []
-            print(f"  {datetime.now():%H:%M:%S} เช็กไม้ที่ถือ (คะแนน {self.score:+d})")
+            rows = {}   # ไม้ที่ถือต่อ รวมเป็นบรรทัดเดียวต่อรอบที่เปิด
             for ticket, t in self.s["open"].items():
                 risk = abs(t["entry"] - t["sl"]) * t["oz"]
                 if ticket not in live or not t["sl"] or not risk:   # ไม้ที่หายไปให้ sync รอบหน้าบันทึก
@@ -459,11 +508,23 @@ class Trader:
                     t["tp"] = TP_STEPS[self.s["tp_n"] % len(TP_STEPS)]
                     self.s["tp_n"] += 1
                 win, why = win_pct(r, s), judge(r, t["best"], s, t["tp"])
-                goal = f" (เป้า {t['tp']:g}R)" if t["tp"] and not why else ""
-                print(f"    {t['side']} {t['entry']:,.2f} {t['pnl']:+.2f}$ ({r:+.2f}R) กำไร {win}% ขาดทุน {100 - win}% -> {why or 'ถือต่อ'}{goal}")
                 if why:
                     out.append((ticket, t["side"], why))
+                else:
+                    rows.setdefault((t.get("opened", 0) // 300 * 300, t["side"]), []).append((t["entry"], t["pnl"], r, win))
+            print(f"\n[{datetime.now():%H:%M:%S}] ถือ {len(self.s['open'])} ไม้  คะแนน {self.score:+d}")
             cut = self.basket(eq)
+            for (at, side), g in sorted(rows.items()):
+                n = len(g)
+                print(f"  {datetime.fromtimestamp(at).strftime('%H:%M') if at else '--:--'} {side:<4} {n:>2} ไม้ @{sum(x[0] for x in g) / n:,.2f}"
+                      f" {sum(x[1] for x in g):>+9,.2f}$ {sum(x[2] for x in g) / n:>+6.2f}R  โอกาสกำไร {sum(x[3] for x in g) / n:.0f}%")
+            if cut:
+                print(f"  >>> {cut}")
+            else:
+                for why in dict.fromkeys(x[2] for x in out):
+                    print(f"  >>> ปิด {sum(x[2] == why for x in out)} ไม้: {why}")
+                if not out:
+                    print("  ถือต่อทุกไม้")
             if cut:
                 out = [(k, t["side"], cut) for k, t in self.s["open"].items() if k in live]
                 self.plan = None
@@ -471,16 +532,20 @@ class Trader:
                     self.s["pause"][side] = int(now) + COOL_MIN * 60
                 self.next_watch = now + 10   # ถ้าปิดไม่ครบ กลับมาปิดต่อเร็ว
             self.save()
-            for ticket, side, why in out:
-                if self.busy():
-                    print("  ใกล้รอบ log ของ start พักไว้ก่อน แล้วเช็กต่อรอบหน้า")
-                    break
-                pnl = b.close(ticket)
+            if out and self.busy():
+                print("  ใกล้รอบ log ของ start พักไว้ก่อน แล้วเช็กต่อรอบหน้า")
+                return
+            info, began, n = {k: (side, why) for k, side, why in out}, time.time(), 0
+            for ticket, pnl in self.closing(b, info):
+                side, why = info[ticket]
+                n += 1
                 if why != FADE:   # เก็บกำไรเพราะแนวโน้มหมดแรงไม่ต้องพัก มีสัญญาณใหม่เปิดได้เลย
                     self.s["pause"][side] = int(now) + COOL_MIN * 60
                 if self.plan and self.plan["side"] == side and COOL_MIN and why != FADE:
                     self.plan = None
                 self.closed(ticket, pnl, eq, why)
+            if n > 1:
+                print(f"  ปิด {n} ไม้ ใช้ {time.time() - began:.0f} วินาที")
         except Exception as e:
             print("  เช็กไม้ไม่สำเร็จ ลองใหม่ครั้งหน้า:", (str(e).splitlines() or [type(e).__name__])[0])
 
@@ -497,13 +562,15 @@ class Trader:
             self.save()
 
         # 1) ถือให้นาน: ปิดเมื่อแนวโน้มกลับข้างชัด หรือมีกำไรแล้วแนวโน้มหมดแรง นอกนั้นถือต่อจนโดน SL
-        for ticket, t in list(s["open"].items()):
+        out = {}
+        for ticket, t in s["open"].items():
             k = 1 if t["side"] == "BUY" else -1
             why = "แนวโน้มกลับข้าง" if a["score"] * k <= -REVERSE else \
                   FADE if t["pnl"] > 0 and a["score"] * k <= 0 else ""
             if why:
-                pnl = b.close(ticket)
-                self.closed(ticket, pnl, eq, why)
+                out[ticket] = why
+        for ticket, pnl in self.closing(b, out):
+            self.closed(ticket, pnl, eq, out[ticket])
         live, eq = self.sync(b, m5)
 
         # 2) เปิดไม้ใหม่
@@ -533,6 +600,14 @@ class Trader:
         if time.time() < until:
             print(f"  เพิ่งตัดไม้ {side} พักฝั่งนี้ถึง {datetime.fromtimestamp(until):%H:%M}")
             return
+        ready = s["entered"] + ENTRY_GAP * 60
+        if slot * 300 < ready:
+            print(f"  เพิ่งเปิดไม้ไป เว้น {ENTRY_GAP} นาที เปิดรอบใหม่ได้ {datetime.fromtimestamp(ready):%H:%M}")
+            return
+        far = review.place(side, m5[-1][4], m5) if FAR and m5 else None
+        if far is not None and far >= FAR:
+            print(f"  ราคาอยู่ใกล้{'ยอด' if side == 'BUY' else 'ก้น'}ของ 1 ชม. ({far:.0%} ของช่วง) ไม่เปิด {side} รอรอบหน้า")
+            return
         dist = SL_ATR * a["atr"]
         base = int(eq * ROUND_RISK_PCT / 100 / SIGNAL_TRADES / dist)
         if base < 1:
@@ -541,7 +616,7 @@ class Trader:
         if full:
             print("  " + full)
             return
-        self.plan = dict(side=side, target=target, done=0, dist=dist, base=base, bars=m5, tries=0, next=0, until=(slot + 1) * 300 - 15)
+        self.plan = dict(slot=slot, side=side, target=target, done=0, dist=dist, base=base, bars=m5, tries=0, next=0, until=(slot + 1) * 300 - 15)
         print(f"  {'ตามสัญญาณ' if target == SIGNAL_TRADES else 'ไม่มีสัญญาณ เอนไปทาง'} {side}: ทยอยเปิดเพิ่ม {target} ไม้ในรอบนี้")
 
     def due(self, now=None):
