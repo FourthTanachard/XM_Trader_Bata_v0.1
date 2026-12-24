@@ -1,0 +1,20 @@
+# ห้ามขึ้น GitHub: ข้อมูลล็อกอิน/คุกกี้ของเบราว์เซอร์
+brave_profile/
+
+# ข้อมูลบัญชีและผลการเทรด
+data/
+*.xlsx
+research/*.csv
+research/journal_start.txt
+
+# ราคาย้อนหลัง (ไฟล์ใหญ่ ราว 27 MB)
+history/*.csv
+
+# สร้างใหม่ได้ / เฉพาะเครื่อง
+venv/
+__pycache__/
+*.pyc
+*.bak
+*.tmp
+.claude/
+.env

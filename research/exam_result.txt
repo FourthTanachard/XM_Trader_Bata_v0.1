@@ -1,0 +1,17 @@
+rule A {'N': 60, 'K': 4} qualified in train: True
+                                      n     win    PF    avgR  95%         t      ret     DD night
+cost x1                              47   38.3%  1.76  +0.261 ±0.408  +1.25    +6.2%   3.0%   6.5
+cost x1.5                            47   38.3%  1.75  +0.258 ±0.408  +1.24    +6.1%   3.0%   6.5
+cost x1.5+$0.1                       47   38.3%  1.74  +0.256 ±0.408  +1.23    +6.1%   3.0%   6.5
+  year 2025                          28   35.7%  1.84  +0.275 ±0.496  +1.08    +3.9%   3.0%   7.1
+  year 2026                          19   42.1%  1.66  +0.240 ±0.711  +0.66    +2.2%   1.9%   5.6
+  BUY only                           28   50.0%  2.68  +0.545 ±0.624  +1.71    +7.8%   1.9%   8.0
+  SELL only                          19   21.1%  0.57  -0.159 ±0.356  -0.88    -1.5%   1.9%   4.3
+coin 1000 runs: avgR median +0.166, p5 -0.047, p95 +0.391; rule beats 76.0%
+buy&hold +39.3% DD 38.8% ratio 1.01  | rule ratio 2.06
+total $/oz +774.6, total nights 307
+FAIL 1 CI lower > 0
+PASS 2 worst cost avgR > 0
+FAIL 3 beats 95% of coins
+PASS 4 ret/DD >= buy&hold
+RESULT: FAIL
