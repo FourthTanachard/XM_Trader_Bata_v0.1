@@ -5,6 +5,7 @@
 import csv, json, re, socket, sys, time
 from datetime import datetime
 from pathlib import Path
+import review
 
 # ---------- ตั้งค่า ----------
 SIGNAL_TRADES = 5       # มีสัญญาณ BUY/SELL จาก start: เปิดเพิ่มได้กี่ไม้ต่อรอบ 5 นาที (ถือรวมไม่เกิน MAX_TRADES)
@@ -26,8 +27,13 @@ CUT_WIN_PCT = 20        # โอกาสจบด้วยกำไรต่ำ
 LOCK_FROM = 1.0         # เคยกำไรถึงกี่ R จึงเริ่มรักษากำไร
 LOCK_GIVE = 0.5         # คืนกำไรจากจุดสูงสุดไปกี่ส่วนแล้วปิด (0.5 = ครึ่งหนึ่ง)
 TRAIL_R = 1.5           # เลื่อนจุดตัดตามกำไรสูงสุด: ร่วงจากจุดสูงสุดกี่ R แล้วปิด (เลื่อนทางกำไรเท่านั้น, 0 = ปิดกฎนี้)
+TP_STEPS = (2.0, 3.0, 0)   # ทยอยเก็บกำไร: แต่ละไม้ได้เป้าวนตามลำดับนี้ (หน่วย R, 0 = ไม่มีเป้า ปล่อยวิ่ง) ใส่ (0,) = ปิดกฎนี้
+# ปิดทุกไม้ ดูจากกำไร/ขาดทุนรวมของชุด (ชุด = ตั้งแต่ไม่มีไม้ค้าง จนปิดหมดอีกครั้ง รวมไม้ที่ปิดไปแล้วในชุด)   % ของ equity ตอนเริ่มชุด
+ALL_FROM = 4.0          # กำไรรวมเคยถึงกี่ % จึงเริ่มกันกำไรหาย (0 = ปิดกฎนี้)
+ALL_GIVE = 0.25         # กำไรรวมหายจากยอดไปกี่ส่วนแล้วปิดทุกไม้ (0.25 = เหลือ 75% ของยอด)
+ALL_LOSS = 3.0          # ขาดทุนรวมถึงกี่ % แล้วปิดทุกไม้ (0 = ปิดกฎนี้)
 HOLD_SCORE = 3          # คะแนนฝั่งเราตั้งแต่เท่านี้ = แนวโน้มยังหนุน ไม่ปิดเก็บกำไร
-COOL_MIN = 30           # หลังตัดขาดทุน/รักษากำไร/ร่วงจากกำไรสูงสุด งดเปิดฝั่งเดิมกี่นาที (0 = เปิดใหม่ได้รอบถัดไป)
+COOL_MIN = 30           # หลังตัดขาดทุน/รักษากำไร/ร่วงจากกำไรสูงสุด/เก็บกำไรตามเป้า งดเปิดฝั่งเดิมกี่นาที (0 = เปิดใหม่ได้รอบถัดไป)
 FADE = "เก็บกำไร แนวโน้มหมดแรง"   # ปิดด้วยเหตุผลนี้ไม่ต้องพัก
 # โอกาสจบด้วยกำไร (%) จากราคาปี 2021-2024 (research/cuts.py)
 # แถว = R ทีละ 0.25 จากต่ำกว่า -0.75 ถึง 1 ขึ้นไป   ช่อง = คะแนนฝั่งเรา ติดลบ, 0, 1-2, 3+
@@ -48,16 +54,26 @@ def win_pct(r, s):
     """โอกาส (%) ที่ไม้จะจบด้วยกำไร จากกำไรตอนนี้ r (หน่วย R) และคะแนนฝั่งเรา s"""
     return WIN[max(-4, min(4, int(r * 4 // 1))) + 4][0 if s < 0 else 1 if s == 0 else 2 if s < 3 else 3]
 
-def judge(r, best, s):
+def judge(r, best, s, tp=0):
     """เหตุผลที่ควรปิดไม้ตอนนี้ หรือ "" ถ้าควรถือต่อ"""
     if win_pct(r, s) < CUT_WIN_PCT:
         return "ตัดขาดทุน โอกาสชนะต่ำ"
+    if tp and r >= tp:
+        return f"เก็บกำไรตามเป้า {tp:g}R"
     if TRAIL_R and best > 0 and r <= best - TRAIL_R:
         return "ร่วงจากกำไรสูงสุด"
     if r > 0 and s <= 0:
         return FADE
     if r > 0 and s < HOLD_SCORE and best >= LOCK_FROM and r <= best * (1 - LOCK_GIVE):
         return "รักษากำไร กำไรลดลงและแนวโน้มอ่อน"
+    return ""
+
+def judge_all(gain, peak, eq):
+    """เหตุผลที่ควรปิดทุกไม้ จากกำไรรวมของชุดตอนนี้และสูงสุด ($) หรือ "" """
+    if ALL_LOSS and gain <= -eq * ALL_LOSS / 100:
+        return "ปิดทุกไม้ ขาดทุนรวมถึงเพดาน"
+    if ALL_FROM and peak >= eq * ALL_FROM / 100 and gain <= peak * (1 - ALL_GIVE):
+        return "ปิดทุกไม้ กันกำไรรวมหาย"
     return ""
 
 class Broker:
@@ -264,7 +280,7 @@ class Trader:
         self.s = json.loads(self.file.read_text("utf-8")) if self.file.exists() else {}
         self.plan = None   # ไม้ที่ยังต้องทยอยเปิดในรอบนี้
         self.score, self.next_watch = None, 0   # คะแนนรอบล่าสุด, เวลาเช็กไม้ครั้งถัดไป
-        for k, v in dict(day="", start=0.0, round=0, doubles=0, open={}, pending=None, halted="", pause={}).items():
+        for k, v in dict(day="", start=0.0, round=0, doubles=0, open={}, pending=None, halted="", pause={}, tp_n=0, basket=None, done=[], after=[]).items():
             self.s.setdefault(k, v)
 
     def save(self):
@@ -287,11 +303,49 @@ class Trader:
 
     def closed(self, ticket, pnl, eq, reason):
         t = self.s["open"].pop(ticket)
+        if self.s["basket"]:
+            self.s["basket"]["real"] += pnl
+        end = None
+        try:   # บันทึกไว้สรุป ผิดพลาดก็ไม่กระทบการปิดไม้
+            self.s["done"].append(review.trade(ticket, t, pnl, reason, self.score))
+            if not self.s["open"]:
+                end = review.build(self.s["done"], self.s["basket"], self.log)
+        except Exception as e:
+            print("  บันทึกสรุปไม่ได้:", e)
+        if not self.s["open"]:
+            self.s["basket"], self.s["done"] = None, []   # ปิดหมดแล้ว ไม้ถัดไปเริ่มชุดใหม่
         if pnl < 0:
             self.s["doubles"] += 1   # แพ้ 1 ไม้ = ไม้ถัดไป 1 ไม้ใหญ่ขึ้น
         self.record("CLOSE", ticket, t, eq, round(pnl, 2), reason)
         self.save()
         print(f"  ปิด {t['side']} {t['oz']} ออนซ์ {pnl:+.2f}$ ({reason})")
+        if end:
+            self.finish(end)
+
+    def finish(self, end):
+        """จบชุด: เก็บลง reviews.jsonl และพิมพ์สรุป ไม่แก้กฎซื้อขาย"""
+        try:
+            review.add(self.data, end)
+            t = end["trades"][-1]
+            self.s["after"].append(dict(id=end["id"], side=t["side"], exit=t["exit"], dist=t["risk"] / t["oz"]))
+            self.save()
+            print(review.text(end))
+            print(review.total(self.data))
+        except Exception as e:
+            print("  บันทึกสรุปไม่ได้:", e)
+
+    def follow(self, bars):
+        """ครบ 30 นาทีหลังจบชุด: บันทึกว่าราคาไปทางไหนต่อ"""
+        try:
+            for p in list(self.s["after"]):
+                a = review.follow(p, bars)
+                if a:
+                    self.s["after"].remove(p)
+                    self.save()
+                    review.add(self.data, a)
+                    print(review.after_text(p, a))
+        except Exception as e:
+            print("  บันทึกสรุปไม่ได้:", e)
 
     def sync(self, b, bars):
         """เทียบไม้ที่จำไว้กับไม้จริง: ไม้ที่หายไปคือโดน SL หรือถูกปิดเอง"""
@@ -317,7 +371,8 @@ class Trader:
 
     def adopt(self, b, ticket, want, eq):
         """บันทึกไม้ใหม่ ถ้าไม่มี SL จริงให้ปิดทันทีและหยุดระบบ"""
-        t = dict(side=want["side"], oz=want["oz"], mult=want["mult"], entry=0, sl=0, pnl=0.0, seen=int(time.time()))
+        t = dict(side=want["side"], oz=want["oz"], mult=want["mult"], entry=0, sl=0, pnl=0.0, seen=int(time.time()),
+                 opened=int(time.time()), score=self.score)
         self.s["open"][ticket] = t
         self.s["pending"] = None
         if self.plan:   # นับโควตาของรอบนี้ รวมไม้ที่เพิ่งพบว่าเข้าจริง
@@ -327,6 +382,8 @@ class Trader:
         self.save()
         entry, sl = b.details(ticket)
         t["entry"], t["sl"] = entry, sl or 0
+        if self.plan:
+            t["place"] = review.place(t["side"], entry, self.plan["bars"])
         self.record("OPEN", ticket, t, eq)
         self.save()
         if not sl:
@@ -338,6 +395,7 @@ class Trader:
     def run(self, b, a, d, m5, slot):
         """1 รอบ 5 นาที เรียกซ้ำในรอบเดิมจะไม่ทำอะไร และไม่โยน error ออกไป"""
         self.score = a["score"]
+        self.follow(m5)
         if self.s["round"] == slot:
             return
         self.plan = None
@@ -363,6 +421,25 @@ class Trader:
             return False
         return now % 300 < 285 and (sig["slot"] == now // 300 or now - sig["time"] > 420)
 
+    def basket(self, eq):
+        """อัปเดตกำไรรวมของชุด คืนเหตุผลที่ต้องปิดทุกไม้ เมื่อสั่งแล้วจำไว้จนปิดครบ แม้ราคาเด้งหรือเปิดโปรแกรมใหม่"""
+        o = self.s["open"].values()
+        flo = sum(t["pnl"] for t in o)
+        k = self.s["basket"]
+        if not k:   # ชุดใหม่ หรือไม้ที่ค้างจากโค้ดเก่า: ประมาณยอดจากกำไรสูงสุดของแต่ละไม้
+            k = self.s["basket"] = dict(eq=eq - flo, real=0.0, cut="",
+                                        peak=sum(t.get("best", 0) * abs(t["entry"] - t["sl"]) * t["oz"] for t in o))
+        gain = k["real"] + flo
+        k["peak"] = max(k["peak"], gain)
+        k["cut"] = k["cut"] or judge_all(gain, k["peak"], k["eq"])
+        line = f" ปิดหมดถ้าเหลือ {k['peak'] * (1 - ALL_GIVE):+,.2f}$" if ALL_FROM and k["peak"] >= k["eq"] * ALL_FROM / 100 else ""
+        print(f"    รวมทั้งชุด {gain:+,.2f}$ (สูงสุด {k['peak']:+,.2f}$){line}" + (f" -> {k['cut']}" if k["cut"] else ""))
+        return k["cut"]
+
+    def busy(self):
+        """ใกล้เวลาที่ start จะอ่านกราฟบนแท็บเดียวกัน"""
+        return time.time() % 300 >= 280
+
     def watch(self, b, now=None):
         """ประเมินทุกไม้ที่ถืออยู่ แล้วปิดไม้ที่น่าจะแพ้หรือกำลังคืนกำไร ไม่โยน error ออกไป"""
         now = now or time.time()
@@ -378,12 +455,26 @@ class Trader:
                 t["pnl"], t["seen"] = live[ticket]["pnl"], int(now)
                 r, s = t["pnl"] / risk, self.score * (1 if t["side"] == "BUY" else -1)
                 t["best"] = max(t.get("best", 0), r)
-                win, why = win_pct(r, s), judge(r, t["best"], s)
-                print(f"    {t['side']} {t['entry']:,.2f} {t['pnl']:+.2f}$ ({r:+.2f}R) กำไร {win}% ขาดทุน {100 - win}% -> {why or 'ถือต่อ'}")
+                if "tp" not in t:   # แจกเป้าวนตามลำดับที่เปิด
+                    t["tp"] = TP_STEPS[self.s["tp_n"] % len(TP_STEPS)]
+                    self.s["tp_n"] += 1
+                win, why = win_pct(r, s), judge(r, t["best"], s, t["tp"])
+                goal = f" (เป้า {t['tp']:g}R)" if t["tp"] and not why else ""
+                print(f"    {t['side']} {t['entry']:,.2f} {t['pnl']:+.2f}$ ({r:+.2f}R) กำไร {win}% ขาดทุน {100 - win}% -> {why or 'ถือต่อ'}{goal}")
                 if why:
                     out.append((ticket, t["side"], why))
+            cut = self.basket(eq)
+            if cut:
+                out = [(k, t["side"], cut) for k, t in self.s["open"].items() if k in live]
+                self.plan = None
+                for _, side, _ in out:   # พักก่อนเริ่มปิด กันเปิดเพิ่มระหว่างที่ยังปิดไม่ครบ
+                    self.s["pause"][side] = int(now) + COOL_MIN * 60
+                self.next_watch = now + 10   # ถ้าปิดไม่ครบ กลับมาปิดต่อเร็ว
             self.save()
             for ticket, side, why in out:
+                if self.busy():
+                    print("  ใกล้รอบ log ของ start พักไว้ก่อน แล้วเช็กต่อรอบหน้า")
+                    break
                 pnl = b.close(ticket)
                 if why != FADE:   # เก็บกำไรเพราะแนวโน้มหมดแรงไม่ต้องพัก มีสัญญาณใหม่เปิดได้เลย
                     self.s["pause"][side] = int(now) + COOL_MIN * 60
@@ -435,6 +526,9 @@ class Trader:
             if any(t["side"] != side for t in s["open"].values()):
                 print("  ไม่มีสัญญาณ และไม้ที่ถืออยู่เป็นฝั่งตรงข้าม ไม่เปิดเพิ่ม")
                 return
+        if s["basket"] and s["basket"]["cut"]:
+            print("  กำลังปิดทุกไม้ ยังไม่เปิดไม้ใหม่")
+            return
         until = s["pause"].get(side, 0)
         if time.time() < until:
             print(f"  เพิ่งตัดไม้ {side} พักฝั่งนี้ถึง {datetime.fromtimestamp(until):%H:%M}")
